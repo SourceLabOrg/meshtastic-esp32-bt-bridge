@@ -63,7 +63,7 @@ In the Meshtastic App (or Web UI / CLI), navigate to **Radio Configuration ➔ M
 6. **`Root Topic` (`root`):** Root topic prefix for your mesh (e.g. `msh` or `msh/US`).
 7. **Channel Uplink / Downlink:** In **Channels ➔ [Channel Name] ➔ Module Settings**, ensure **Uplink Enabled** and/or **Downlink Enabled** is toggled ON for the channel(s) you wish to bridge to MQTT.
 
-During the initial BLE connection, the bridge sends a `want_config_id` packet and receives `FromRadio.moduleConfig.mqtt`, automatically initializing the gateway session.
+During the initial BLE connection, the bridge sends a `want_config_id` packet and receives `FromRadio.channel`, `FromRadio.config.lora`, and `FromRadio.moduleConfig.mqtt`, automatically initializing the gateway session and its exact per-channel MQTT subscriptions.
 
 ---
 
@@ -137,7 +137,35 @@ The bridge routes and filters packets across BLE, TCP, and MQTT according to the
 | Source | Direction | Bridge Action | Sent to Radio? |
 | :--- | :--- | :--- | :--- |
 | **TCP Phone App** | Phone App ➔ Radio | Strips `0x94 0xC3` framing and writes directly to `ToRadio` characteristic (high priority). | ✅ **Yes** |
-| **MQTT Broker** | Internet MQTT ➔ Radio | Wraps incoming downlink payload into a `ToRadio` envelope and writes to `ToRadio`. | ✅ **Yes** |
+| **MQTT Broker (`<root>/2/e/<downlink_channel>/+`, `<root>/2/e/PKI/+`)** | Internet MQTT ➔ Radio | Wraps matching downlink packet payload into a `ToRadio` envelope and writes to `ToRadio` (includes legitimate `<root>/2/e/<channel>/!<own_id>` self-echoes used for Implicit ACKs). | ✅ **Yes** |
+| **MQTT Broker (`/2/map/`, `/2/stat/`, non-downlink channels, disabled `/2/json/`)** | Internet MQTT ➔ Bridge | Rejected by broker subscriptions and defense-in-depth `MQTT_EVENT_DATA` topic filter (`msgs_filtered` counter incremented). | ❌ **No (Filtered)** — Prevents BLE/GATT Long Write waste and radio `packetPool` / `MapReport` self-echo bugs. |
+
+### 4.4.1 Selective Downlink Subscriptions & Topic Filtering (Matching Meshtastic `MQTT.cpp`)
+
+Previously, the bridge subscribed blindly to `<root>/#`. While simple, `<root>/#` pulls down upload-only telemetry/map topics and foreign channels that the connected radio cannot decrypt or relay, wasting BLE bandwidth (including multi-frame GATT Long Writes on nRF52 radios with `MTU=247`) and feeding unintended self-echoes back into the radio's `MqttClientProxy` handler.
+
+To match native Meshtastic (`src/mqtt/MQTT.cpp`) and official mobile apps, the bridge performs **channel-aware auto-sync** and **defense-in-depth downlink filtering**:
+
+1. **What Gets Auto-Synced & When:**
+   * Whenever BLE connects (or a radio config change occurs), the bridge sends `want_config_id` and passively inspects three `FromRadio` packet variants inside `mqtt_net_handle_from_radio()`:
+     * **`FromRadio.channel` (indices `0..7`):** Records `role`, `settings.name`, `settings.uplink_enabled`, and `settings.downlink_enabled`.
+     * **`FromRadio.config.lora`:** Records `use_preset` and `modem_preset` so channels with an empty `settings.name` resolve to the canonical Meshtastic preset topic name (e.g., `LongFast`, `MediumFast`, `LongMod`, or `Custom`).
+     * **`FromRadio.moduleConfig.mqtt`:** Records broker settings (`address`, `port`, `username`, `password`, `tls_enabled`, `root`, `proxy_to_client_enabled`) plus `json_enabled`.
+   * On `MQTT_EVENT_CONNECTED` — and whenever any channel, LoRa preset, or `json_enabled` setting changes while connected (either via `want_config_id` or live local `AdminMessage` `set_channel` / `set_config` / `set_module_config` edits from TCP clients) — `mqtt_sync_subscriptions()` reconciles the broker's live subscription set (unsubscribing removed topics and subscribing added topics).
+   * *Uplink-only mode:* If no active channel has `downlink_enabled == true`, the bridge connects to the broker for uplinks with **0** downlink subscriptions.
+
+2. **Exact Topics Subscribed:**
+   For each active (`role != DISABLED`) channel with `downlink_enabled == true` (normalized root `<root>`):
+   * **`<root>/2/e/<channel_name>/+`** — Encrypted protobuf mesh packets (including self-echoes `<root>/2/e/<channel_name>/!<own_node_id>`, which Meshtastic requires to generate Implicit ACKs).
+   * **`<root>/2/json/<channel_name>/+`** — Subscribed **only** when `ModuleConfig.mqtt.json_enabled == true`.
+   * **`<root>/2/e/PKI/+`** — Subscribed once whenever at least one channel has `downlink_enabled == true`, ensuring private 1-to-1 PKI Direct Messages continue to cross the gateway.
+
+3. **What Gets Filtered and Why (Broker + `MQTT_EVENT_DATA` Guard):**
+   * **`<root>/2/map/...` (Map Reports):** Upload-only node map beacons. Echoing them back into `ToRadio` wastes BLE airtime and triggers a Meshtastic `2.7.26` ordering bug that allocates spurious `Portnum=5` `packetPool` responses (`requestId=0`).
+   * **`<root>/2/stat/...` (Broker/Node Status) & Non-Packet Topics:** Not valid `ServiceEnvelope` mesh downlinks.
+   * **Foreign / Non-Downlink Channels (e.g. `<root>/2/e/<other_channel>/+`):** Meshtastic gateways only relay MQTT channels configured locally with `downlink_enabled == true`; forwarding unconfigured channels over BLE forces the radio to parse and discard them (and triggers `1,024`-byte dynamic `_long_wr` allocations on nRF52 when payloads exceed `244` bytes).
+   * **`<root>/2/json/...` when `json_enabled == false`:** Prevents unnecessary JSON payloads from crossing BLE.
+   * **Enforcement:** Even during transient resubscription windows, `mqtt_should_forward_downlink_topic()` in `MQTT_EVENT_DATA` validates every inbound message against the synced channel table before encoding `ToRadio`, incrementing `msgs_filtered` (`meshbridge_mqtt_filtered_total` in `/metrics`) for any rejected topic.
 
 ### 4.5 Dual-Queue Architecture & Command Prioritization
 
@@ -164,7 +192,7 @@ To prevent high-volume MQTT mesh traffic from blocking interactive phone app com
    * **Runtime Headroom:** Preserves **~106 KB free heap on ESP32-S3** and **~95 KB on Classic ESP32 (`esp32dev`)**, preventing heap starvation during simultaneous TLS handshakes, mDNS resolution, and WebUI HTTP serving.
 
 #### BLE Write Pacing vs. WiFi Burst Backpressure (Architectural Rationale)
-When MQTT subscribes to `<root>/#` or receives a burst of mesh packets over WiFi, dozens of packets can arrive from the broker in a few milliseconds (megabit WiFi speed), whereas the physical 2.4 GHz BLE link operates on 15–30ms connection intervals:
+When MQTT receives a burst of downlink packets over WiFi (even on active `<root>/2/e/<channel>/+` channels), dozens of packets can arrive from the broker in a few milliseconds (megabit WiFi speed), whereas the physical 2.4 GHz BLE link operates on 15–30ms connection intervals:
 * **Why `bridgeBleTask` Paces BLE Writes at `BLE_WRITE_PACING_MS` (`12ms`/packet):**
   Meshtastic's `ToRadio` GATT characteristic requires *Write Without Response* (`toRadioChar->writeValue(data, len, false)`). Under the hood, NimBLE's `ble_gattc_write_no_rsp_flat()` is non-blocking—it immediately allocates buffers from NimBLE's internal `msys_1` pool (`CONFIG_BT_NIMBLE_MSYS1_BLOCK_COUNT = 24` blocks of 255 bytes; up to 3 blocks per 512B MTU packet) and queues an ACL frame (`12` buffers max) without waiting for the radio to transmit over the air.
   In `bridgeBleTask`, gating outbound writes on `canWriteNow` (`BLE_WRITE_PACING_MS = 12`, ~83 pkt/s max) alongside the `10ms` wait on `tcp_to_ble_queue` ensures that neither background MQTT bursts nor simultaneous `FromRadio` fast-poll reads (`pendingRadioRead == true`, `waitTicks == 0`) can dump queued packets into NimBLE at 1ms intervals, preventing `msys_1` exhaustion (`BLE_HS_ENOMEM` / `ToRadio` write errors) and overrunning the Meshtastic radio's internal `ToRadio` receive buffer.
@@ -244,10 +272,10 @@ flowchart TD
 A dedicated **MQTT Gateway (Auto-Sync from Radio)** card added to the captive portal:
 * **Toggle Switch:** "Enable MQTT Gateway" (master toggle).
 * **Live Radio Sync Information Panel:**
-  * *Radio Proxy Enabled:* `Yes` / `No`
+  * *Radio Proxy Enabled:* `Enabled (Ready)` / `Disabled on Radio`
   * *Detected Broker:* `mqtt.meshtastic.org:8883 (TLS)`
-  * *Username:* `meshdev`
   * *Root Topic:* `msh/US`
+  * *Subscriptions:* Live comma-separated list of active MQTT topic filters (e.g., `msh/US/2/e/LongFast/+, msh/US/2/e/PKI/+`) or `(None — uplink only)`.
 * **TLS & Security Overrides (Bridge-Specific):**
   * *Skip Certificate Validation Checkbox:* Bypasses trust chain check for self-signed or local IP brokers.
   * *Custom CA Certificate (PEM Text Area):* Allows uploading / pasting custom root CA public certificates for secure private TLS.
@@ -383,7 +411,7 @@ To support verified TLS connections to public MQTT brokers (such as `mqtt.meshta
 - [x] Create `include/mqtt_net.h` and `src/mqtt_net.cpp`.
 - [x] Implement broker connection, reconnection backoff, keep-alive loop, and TLS support using ESP-IDF `mqtt_client`.
 - [x] Implement Mozilla Root CA bundle verification and self-signed `MBEDTLS_SSL_VERIFY_NONE` insecure bypass.
-- [x] Implement topic subscription matching (`<root>/#` or custom channels).
+- [x] Implement topic subscription matching (`<root>/2/e/<downlink_channel>/+`, `<root>/2/e/PKI/+`, optional `<root>/2/json/...`) and defense-in-depth downlink filtering (`mqtt_should_forward_downlink_topic()`).
 - [x] Implement message publishing from `MqttClientProxyMessage` payloads.
 - [x] Implement radio `MQTTConfig` parser for Auto-Sync mode.
 - [x] Implement self-locking recursive mutex thread synchronization (`MqttLockGuard`).
@@ -425,5 +453,5 @@ To support verified TLS connections to public MQTT brokers (such as `mqtt.meshta
     * External analytics/monitoring software requiring raw telemetry/proxy streams.
     * Multi-client proxy configurations where the TCP client explicitly manages deduplication.
 
-### 9.2 Selective Downlink Topic Subscriptions
-* Provide granular channel filtering options (e.g. subscribe only to primary channel `#` or specific downlink subtopics) to further reduce BLE queue bandwidth in congested mesh regions.
+### 9.2 Selective Downlink Topic Subscriptions ✅ (Implemented)
+* Auto-synced channel-aware subscriptions (`<root>/2/e/<downlink_channel>/+`, `<root>/2/e/PKI/+`, optional `<root>/2/json/...`) and `MQTT_EVENT_DATA` topic filtering are now implemented in `src/mqtt_net.cpp` (see Section 4.4.1), with active subscriptions exposed in `/status` and filtered counts exported via `/metrics` (`meshbridge_mqtt_filtered_total`).

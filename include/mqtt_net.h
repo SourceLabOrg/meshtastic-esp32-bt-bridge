@@ -34,6 +34,7 @@ struct MqttStatus {
 
     // MQTT settings stored on the radio (cached)
     bool radio_proxy_enabled = false;
+    bool radio_json_enabled = false;
     String radio_server = "";
     uint16_t radio_port = 1883;
     bool radio_tls = false;
@@ -45,10 +46,12 @@ struct MqttStatus {
     uint16_t active_port = 1883;
     String active_root = "msh";
     bool active_tls = false;
+    String subscribed_topics = "";
 
     // Counters/State.
     uint32_t msgs_published = 0;
     uint32_t msgs_received = 0;
+    uint32_t msgs_filtered = 0;
     uint32_t msgs_dropped = 0;
     uint32_t msgs_invalid = 0;
     String last_error = "";
@@ -111,6 +114,12 @@ void mqtt_net_set_downlink_callback(MqttDownlinkCallback cb);
  * @return Returns true if the packet was an MQTT proxy message (and should not be broadcast to TCP clients).
  */
 bool mqtt_net_handle_from_radio(const uint8_t* data, size_t len);
+
+/**
+ * Inspects outgoing ToRadio TCP->BLE bytes for local AdminMessage channel/LoRa/MQTT edits
+ * so MQTT subscriptions stay in sync immediately without needing a manual config reload.
+ */
+void mqtt_net_handle_to_radio(const uint8_t* data, size_t len);
 
 /**
  * Publishes an MQTT message directly to the active broker

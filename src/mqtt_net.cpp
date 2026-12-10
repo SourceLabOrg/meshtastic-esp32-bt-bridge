@@ -9,9 +9,14 @@
 #include <pb_decode.h>
 #include <pb_encode.h>
 #include "meshtastic/mesh.pb.h"
+#include "meshtastic/admin.pb.h"
+#include "meshtastic/channel.pb.h"
+#include "meshtastic/config.pb.h"
 #include "meshtastic/module_config.pb.h"
+#include "meshtastic/portnums.pb.h"
 #include "utils.h"
 #include <atomic>
+#include <cstring>
 
 /**
  * Embedded Mozilla Root CA Bundle
@@ -31,6 +36,7 @@ static std::atomic<bool> s_mqtt_enabled{false};
  */
 static std::atomic<uint32_t> s_msgs_published{0};
 static std::atomic<uint32_t> s_msgs_received{0};
+static std::atomic<uint32_t> s_msgs_filtered{0};
 static std::atomic<uint32_t> s_msgs_invalid{0};
 
 void mqtt_net_record_invalid() {
@@ -48,8 +54,23 @@ static esp_err_t mqtt_tls_insecure_attach(void *conf) {
     return ESP_OK;
 }
 
+static constexpr size_t MESHTASTIC_MAX_CHANNELS = 8;
+static constexpr size_t MQTT_MAX_SUB_TOPICS = 18; // Up to 8 /2/e/ + 8 /2/json/ + 1 /2/e/PKI/+ + 1 spare
+static constexpr size_t MQTT_MAX_TOPIC_FILTER_LEN = 80;
+
 /**
- * Active Broker Session Definition for change detection.
+ * Cached per-channel MQTT downlink configuration auto-synced from FromRadio.channel.
+ */
+struct SyncedRadioChannel {
+    bool valid = false;
+    meshtastic_Channel_Role role = meshtastic_Channel_Role_DISABLED;
+    bool uplink_enabled = false;
+    bool downlink_enabled = false;
+    char name[16] = {0}; // ChannelSettings.name max_size is 12
+};
+
+/**
+ * Active Broker Session Definition for change detection and live subscription tracking.
  */
 struct ActiveBrokerSession {
     String server = "";
@@ -61,7 +82,21 @@ struct ActiveBrokerSession {
     bool tls_insecure = false;
     String custom_ca = "";
     bool is_active = false;
+    bool broker_connected = false;
+    char subscribed_topics[MQTT_MAX_SUB_TOPICS][MQTT_MAX_TOPIC_FILTER_LEN] = {{0}};
+    size_t subscribed_count = 0;
 };
+
+static SyncedRadioChannel s_radio_channels[MESHTASTIC_MAX_CHANNELS];
+static bool s_lora_use_preset = true;
+static meshtastic_Config_LoRaConfig_ModemPreset s_lora_modem_preset =
+    meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+static bool s_radio_json_enabled = false;
+static uint32_t s_local_node_num = 0;
+
+// Static scratch buffers protected by mqttMutex to avoid large protobuf structs on Core 1's BLE task stack.
+static meshtastic_ToRadio s_to_radio_scratch;
+static meshtastic_AdminMessage s_admin_scratch;
 
 
 /**
@@ -208,6 +243,314 @@ static String mqtt_net_parse_error_details(esp_mqtt_event_handle_t event) {
 }
 
 /**
+ * Maps Meshtastic's LoRaConfig.modem_preset (or custom non-preset config) to the canonical
+ * default channel name used by Meshtastic firmware (Channels::getName / MQTT::sendSubscriptions)
+ * when ChannelSettings.name is empty.
+ */
+static const char* mqtt_modem_preset_to_channel_name(
+    bool usePreset,
+    meshtastic_Config_LoRaConfig_ModemPreset preset
+) {
+    if (!usePreset) {
+        return "Custom";
+    }
+    switch (preset) {
+        case meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST:      return "LongFast";
+        case meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW:      return "LongSlow";
+        case meshtastic_Config_LoRaConfig_ModemPreset_VERY_LONG_SLOW: return "VLongSlow";
+        case meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW:    return "MediumSlow";
+        case meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST:    return "MediumFast";
+        case meshtastic_Config_LoRaConfig_ModemPreset_SHORT_SLOW:     return "ShortSlow";
+        case meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST:     return "ShortFast";
+        case meshtastic_Config_LoRaConfig_ModemPreset_LONG_MODERATE:  return "LongMod";
+        case meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO:    return "ShortTurbo";
+        case meshtastic_Config_LoRaConfig_ModemPreset_LONG_TURBO:     return "LongTurbo";
+        case meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST:      return "LiteFast";
+        case meshtastic_Config_LoRaConfig_ModemPreset_LITE_SLOW:      return "LiteSlow";
+        case meshtastic_Config_LoRaConfig_ModemPreset_NARROW_FAST:    return "NarrowFast";
+        case meshtastic_Config_LoRaConfig_ModemPreset_NARROW_SLOW:    return "NarrowSlow";
+        case meshtastic_Config_LoRaConfig_ModemPreset_TINY_FAST:      return "TinyFast";
+        case meshtastic_Config_LoRaConfig_ModemPreset_TINY_SLOW:      return "TinySlow";
+        case meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_TURBO:   return "MediumTurbo";
+        default:                                                      return "LongFast";
+    }
+}
+
+/**
+ * Resolves the effective MQTT topic channel name for a synced radio channel.
+ * Caller must hold mqttMutex.
+ */
+static const char* mqtt_resolve_channel_name_locked(const SyncedRadioChannel& ch) {
+    if (ch.name[0] != '\0') {
+        return ch.name;
+    }
+    return mqtt_modem_preset_to_channel_name(s_lora_use_preset, s_lora_modem_preset);
+}
+
+/**
+ * Normalizes a Meshtastic MQTT root topic by defaulting empty roots to "msh" and
+ * stripping any trailing '/' characters so topic assembly never produces "//".
+ */
+static void mqtt_normalize_root(const String& rawRoot, char* outBuf, size_t outSize) {
+    if (outSize == 0) {
+        return;
+    }
+    const char* src = rawRoot.isEmpty() ? "msh" : rawRoot.c_str();
+    strncpy(outBuf, src, outSize - 1);
+    outBuf[outSize - 1] = '\0';
+
+    size_t len = strlen(outBuf);
+    while (len > 0 && outBuf[len - 1] == '/') {
+        outBuf[--len] = '\0';
+    }
+    if (len == 0) {
+        strncpy(outBuf, "msh", outSize - 1);
+        outBuf[outSize - 1] = '\0';
+    }
+}
+
+static bool mqtt_topic_list_contains(
+    const char topics[][MQTT_MAX_TOPIC_FILTER_LEN],
+    size_t count,
+    const char* candidate
+) {
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(topics[i], candidate) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mqtt_topic_list_add_unique(
+    char topics[][MQTT_MAX_TOPIC_FILTER_LEN],
+    size_t& count,
+    size_t maxTopics,
+    const char* candidate
+) {
+    if (count >= maxTopics || candidate[0] == '\0') {
+        return;
+    }
+    if (!mqtt_topic_list_contains(topics, count, candidate)) {
+        strncpy(topics[count], candidate, MQTT_MAX_TOPIC_FILTER_LEN - 1);
+        topics[count][MQTT_MAX_TOPIC_FILTER_LEN - 1] = '\0';
+        count++;
+    }
+}
+
+/**
+ * Builds the exact list of MQTT topic filters matching native Meshtastic MQTT::sendSubscriptions():
+ *   - <root>/2/e/<channel>/+    for every active channel with downlink_enabled == true
+ *   - <root>/2/json/<channel>/+ for every active channel with downlink_enabled == true (only when json_enabled == true)
+ *   - <root>/2/e/PKI/+          whenever at least one channel has downlink_enabled == true (for 1-to-1 PKI DMs)
+ *
+ * Non-packet topics (<root>/2/map/..., <root>/2/stat/...) and channels without downlink_enabled
+ * are never subscribed. Caller must hold mqttMutex.
+ */
+static size_t mqtt_build_desired_topics_locked(
+    const char* normRoot,
+    char outTopics[][MQTT_MAX_TOPIC_FILTER_LEN],
+    size_t maxTopics
+) {
+    size_t count = 0;
+    bool hasDownlink = false;
+    char buf[MQTT_MAX_TOPIC_FILTER_LEN];
+
+    for (size_t i = 0; i < MESHTASTIC_MAX_CHANNELS; i++) {
+        const SyncedRadioChannel& ch = s_radio_channels[i];
+        if (!ch.valid || ch.role == meshtastic_Channel_Role_DISABLED || !ch.downlink_enabled) {
+            continue;
+        }
+        hasDownlink = true;
+        const char* chName = mqtt_resolve_channel_name_locked(ch);
+
+        int n = snprintf(buf, sizeof(buf), "%s/2/e/%s/+", normRoot, chName);
+        if (n > 0 && (size_t)n < sizeof(buf)) {
+            mqtt_topic_list_add_unique(outTopics, count, maxTopics, buf);
+        }
+
+        if (s_radio_json_enabled) {
+            n = snprintf(buf, sizeof(buf), "%s/2/json/%s/+", normRoot, chName);
+            if (n > 0 && (size_t)n < sizeof(buf)) {
+                mqtt_topic_list_add_unique(outTopics, count, maxTopics, buf);
+            }
+        }
+    }
+
+    if (hasDownlink) {
+        int n = snprintf(buf, sizeof(buf), "%s/2/e/PKI/+", normRoot);
+        if (n > 0 && (size_t)n < sizeof(buf)) {
+            mqtt_topic_list_add_unique(outTopics, count, maxTopics, buf);
+        }
+    }
+
+    return count;
+}
+
+/**
+ * Formats currentSession.subscribed_topics into currentStatus.subscribed_topics for /status & WebUI.
+ * Caller must hold mqttMutex.
+ */
+static void mqtt_update_subscribed_status_locked() {
+    if (!currentSession.broker_connected || currentSession.subscribed_count == 0) {
+        currentStatus.subscribed_topics = "";
+        return;
+    }
+    String joined = "";
+    for (size_t i = 0; i < currentSession.subscribed_count; i++) {
+        if (i > 0) {
+            joined += ", ";
+        }
+        joined += currentSession.subscribed_topics[i];
+    }
+    currentStatus.subscribed_topics = joined;
+}
+
+/**
+ * Reconciles active broker subscriptions against the radio's synced channels and MQTT settings.
+ * Computes the unsubscribe/subscribe diff under mqttMutex, then invokes ESP-IDF subscribe/unsubscribe
+ * calls outside mqttMutex to avoid any lock-order inversion with esp_mqtt_task.
+ */
+static void mqtt_sync_subscriptions(esp_mqtt_client_handle_t explicitClient = NULL, bool resetExisting = false) {
+    char toUnsub[MQTT_MAX_SUB_TOPICS][MQTT_MAX_TOPIC_FILTER_LEN];
+    size_t unsubCount = 0;
+    char toSub[MQTT_MAX_SUB_TOPICS][MQTT_MAX_TOPIC_FILTER_LEN];
+    size_t subCount = 0;
+    size_t desiredCount = 0;
+    esp_mqtt_client_handle_t client = NULL;
+
+    {
+        MqttLockGuard lock;
+        if (resetExisting) {
+            currentSession.subscribed_count = 0;
+        }
+
+        client = explicitClient ? explicitClient : mqttClient;
+        if (!client || !currentSession.broker_connected) {
+            mqtt_update_subscribed_status_locked();
+            return;
+        }
+
+        char normRoot[40];
+        mqtt_normalize_root(currentStatus.active_root, normRoot, sizeof(normRoot));
+
+        char desired[MQTT_MAX_SUB_TOPICS][MQTT_MAX_TOPIC_FILTER_LEN];
+        desiredCount = mqtt_build_desired_topics_locked(normRoot, desired, MQTT_MAX_SUB_TOPICS);
+
+        for (size_t i = 0; i < currentSession.subscribed_count; i++) {
+            if (!mqtt_topic_list_contains(desired, desiredCount, currentSession.subscribed_topics[i])) {
+                strncpy(toUnsub[unsubCount], currentSession.subscribed_topics[i], MQTT_MAX_TOPIC_FILTER_LEN - 1);
+                toUnsub[unsubCount][MQTT_MAX_TOPIC_FILTER_LEN - 1] = '\0';
+                unsubCount++;
+            }
+        }
+
+        for (size_t i = 0; i < desiredCount; i++) {
+            if (!mqtt_topic_list_contains(currentSession.subscribed_topics, currentSession.subscribed_count, desired[i])) {
+                strncpy(toSub[subCount], desired[i], MQTT_MAX_TOPIC_FILTER_LEN - 1);
+                toSub[subCount][MQTT_MAX_TOPIC_FILTER_LEN - 1] = '\0';
+                subCount++;
+            }
+        }
+
+        currentSession.subscribed_count = desiredCount;
+        for (size_t i = 0; i < desiredCount; i++) {
+            strncpy(currentSession.subscribed_topics[i], desired[i], MQTT_MAX_TOPIC_FILTER_LEN - 1);
+            currentSession.subscribed_topics[i][MQTT_MAX_TOPIC_FILTER_LEN - 1] = '\0';
+        }
+        mqtt_update_subscribed_status_locked();
+    }
+
+    for (size_t i = 0; i < unsubCount; i++) {
+        int msg_id = esp_mqtt_client_unsubscribe(client, toUnsub[i]);
+        log_i("[MQTT] Unsubscribed from topic '%s' (msg_id: %d)", toUnsub[i], msg_id);
+    }
+
+    for (size_t i = 0; i < subCount; i++) {
+        int msg_id = esp_mqtt_client_subscribe(client, toSub[i], 0);
+        log_i("[MQTT] Subscribed to topic '%s' (msg_id: %d)", toSub[i], msg_id);
+    }
+
+    if (resetExisting && desiredCount == 0) {
+        log_i("[MQTT] Connected with 0 downlink subscriptions (uplink-only or awaiting radio channel sync).");
+    }
+}
+
+/**
+ * Defense-in-depth downlink topic filter.
+ * Ensures only valid packet topics matching an active downlink_enabled channel (or PKI DMs)
+ * are forwarded over BLE to ToRadio, rejecting /2/map/, /2/stat/, disabled /2/json/, and
+ * unsubscribed foreign channels even during transient resubscription windows.
+ */
+static bool mqtt_should_forward_downlink_topic(const char* topic, size_t topicLen) {
+    if (!topic || topicLen == 0) {
+        return false;
+    }
+
+    MqttLockGuard lock;
+    char normRoot[40];
+    mqtt_normalize_root(currentStatus.active_root, normRoot, sizeof(normRoot));
+    size_t rootLen = strlen(normRoot);
+
+    // Must start with "<normRoot>/2/"
+    if (topicLen <= rootLen + 3 ||
+        memcmp(topic, normRoot, rootLen) != 0 ||
+        memcmp(topic + rootLen, "/2/", 3) != 0) {
+        return false;
+    }
+
+    const char* sub = topic + rootLen + 3;
+    size_t subLen = topicLen - (rootLen + 3);
+
+    bool isEncryptedPath = false;
+    const char* rest = NULL;
+    size_t restLen = 0;
+
+    if (subLen > 2 && memcmp(sub, "e/", 2) == 0) {
+        isEncryptedPath = true;
+        rest = sub + 2;
+        restLen = subLen - 2;
+    } else if (s_radio_json_enabled && subLen > 5 && memcmp(sub, "json/", 5) == 0) {
+        isEncryptedPath = false;
+        rest = sub + 5;
+        restLen = subLen - 5;
+    } else {
+        // Reject /2/map/..., /2/stat/..., and /2/json/... when json_enabled == false
+        return false;
+    }
+
+    // Remaining path must match "<channel>/<gateway_id>" (single-level '+' wildcard)
+    const char* slash = (const char*)memchr(rest, '/', restLen);
+    if (!slash) {
+        return false;
+    }
+    size_t chLen = (size_t)(slash - rest);
+    size_t gwLen = restLen - chLen - 1;
+    if (chLen == 0 || gwLen == 0 || memchr(slash + 1, '/', gwLen) != NULL) {
+        return false;
+    }
+
+    bool anyDownlink = false;
+    for (size_t i = 0; i < MESHTASTIC_MAX_CHANNELS; i++) {
+        const SyncedRadioChannel& ch = s_radio_channels[i];
+        if (!ch.valid || ch.role == meshtastic_Channel_Role_DISABLED || !ch.downlink_enabled) {
+            continue;
+        }
+        anyDownlink = true;
+        const char* resolvedName = mqtt_resolve_channel_name_locked(ch);
+        if (strlen(resolvedName) == chLen && memcmp(rest, resolvedName, chLen) == 0) {
+            return true;
+        }
+    }
+
+    if (anyDownlink && isEncryptedPath && chLen == 3 && memcmp(rest, "PKI", 3) == 0) {
+        return true;
+    }
+
+    return false;
+}
+
+/**
  * Event handler for ESP-IDF MQTT Client.
  * @param event The event to process.
  * @return
@@ -217,13 +560,15 @@ static esp_err_t mqtt_event_handler(esp_mqtt_event_handle_t event) {
         // On Connect.
         case MQTT_EVENT_CONNECTED: {
             log_i("[MQTT] Connected to broker successfully.");
+            {
+                MqttLockGuard lock;
+                currentSession.broker_connected = true;
+                currentSession.subscribed_count = 0;
+            }
             mqtt_net_set_state(MQTT_STATE_CONNECTED);
 
-            // Subscribe to synced root topic: <root>/# (e.g., "msh/#" or "msh/JP/#" etc...)
-            String root = currentStatus.active_root.isEmpty() ? "msh" : currentStatus.active_root;
-            String subTopic = root.endsWith("/") ? (root + "#") : (root + "/#");
-            int msg_id = esp_mqtt_client_subscribe(event->client, subTopic.c_str(), 0);
-            log_i("[MQTT] Subscribed to topic '%s' (msg_id: %d)", subTopic.c_str(), msg_id);
+            // Subscribe strictly to active downlink_enabled channels + PKI (matching Meshtastic MQTT.cpp)
+            mqtt_sync_subscriptions(event->client, true);
             break;
         }
 
@@ -233,6 +578,9 @@ static esp_err_t mqtt_event_handler(esp_mqtt_event_handle_t event) {
             bool isEnabled = false;
             {
                 MqttLockGuard lock;
+                currentSession.broker_connected = false;
+                currentSession.subscribed_count = 0;
+                mqtt_update_subscribed_status_locked();
                 isEnabled = currentConfig.enabled;
             }
             mqtt_net_set_state(isEnabled ? MQTT_STATE_DISCONNECTED : MQTT_STATE_DISABLED);
@@ -245,7 +593,25 @@ static esp_err_t mqtt_event_handler(esp_mqtt_event_handle_t event) {
         }
 
         case MQTT_EVENT_DATA: {
-            // Log and increment received counter
+            if (event->current_data_offset != 0 || event->data_len != event->total_data_len) {
+                log_w("[MQTT] Dropping fragmented/oversized MQTT downlink (%d/%d bytes, offset=%d)",
+                      event->data_len, event->total_data_len, event->current_data_offset);
+                mqtt_net_record_invalid();
+                break;
+            }
+            if (!event->topic || event->topic_len <= 0) {
+                log_w("[MQTT] Dropping MQTT downlink with empty topic (%d bytes)", event->data_len);
+                mqtt_net_record_invalid();
+                break;
+            }
+
+            if (!mqtt_should_forward_downlink_topic(event->topic, (size_t)event->topic_len)) {
+                s_msgs_filtered.fetch_add(1, std::memory_order_relaxed);
+                log_d("[MQTT] Filtered non-downlink topic '%.*s' (%d bytes)", event->topic_len, event->topic, event->data_len);
+                break;
+            }
+
+            // Log and increment received counter for accepted downlink packets
             log_d("[MQTT] Received message on topic '%.*s' (%d bytes)", event->topic_len, event->topic, event->data_len);
             s_msgs_received.fetch_add(1, std::memory_order_relaxed);
 
@@ -337,19 +703,16 @@ static void mqtt_net_destroy_client() {
     }
 }
 
-// Client starter (releases lock before starting MQTT task to prevent deadlocks)
+// Client starter (releases lock before destroying old client or starting new MQTT task to prevent deadlocks)
 static void mqtt_net_start_client(const String& server, uint16_t port, const String& user, const String& pass, bool tls, bool tls_insecure, const String& custom_ca) {
+    // Destroy any existing client outside mqttMutex so esp_mqtt_client_stop() never stalls
+    // if esp_mqtt_task is waiting on mqttMutex inside MQTT_EVENT_DATA.
+    mqtt_net_destroy_client();
+
     esp_mqtt_client_config_t mqtt_cfg = {};
     esp_mqtt_client_handle_t newClient = NULL;
     {
         MqttLockGuard lock;
-
-        /**
-         * If we already have a client... destroy it first...
-         */
-        if (mqttClient) {
-            mqtt_net_destroy_client();
-        }
 
         // Sanity check config.
         if (server.isEmpty()) {
@@ -374,6 +737,9 @@ static void mqtt_net_start_client(const String& server, uint16_t port, const Str
         currentSession.tls_insecure = tls_insecure;
         currentSession.custom_ca = custom_ca;
         currentSession.is_active = true;
+        currentSession.broker_connected = false;
+        currentSession.subscribed_count = 0;
+        mqtt_update_subscribed_status_locked();
 
         // Reset the disconnect grace timer on connect.
         mqtt_net_reset_grace_timer();
@@ -448,6 +814,9 @@ static void mqtt_net_stop_client() {
     {
         MqttLockGuard lock;
         currentSession.is_active = false;
+        currentSession.broker_connected = false;
+        currentSession.subscribed_count = 0;
+        mqtt_update_subscribed_status_locked();
         mqtt_net_reset_grace_timer();
         mqtt_net_set_state(MQTT_STATE_DISABLED);
     }
@@ -664,6 +1033,222 @@ bool mqtt_net_publish(const char* topic, const uint8_t* payload, size_t len, boo
     }
 }
 
+static bool mqtt_apply_channel_locked(const meshtastic_Channel& ch) {
+    if (ch.index < 0 || ch.index >= (int8_t)MESHTASTIC_MAX_CHANNELS) {
+        return false;
+    }
+
+    SyncedRadioChannel& slot = s_radio_channels[ch.index];
+    meshtastic_Channel_Role newRole = ch.role;
+    bool newUplink = (ch.role != meshtastic_Channel_Role_DISABLED && ch.has_settings)
+                         ? ch.settings.uplink_enabled
+                         : false;
+    bool newDownlink = (ch.role != meshtastic_Channel_Role_DISABLED && ch.has_settings)
+                           ? ch.settings.downlink_enabled
+                           : false;
+    char newName[sizeof(slot.name)] = {0};
+    if (ch.role != meshtastic_Channel_Role_DISABLED && ch.has_settings) {
+        strncpy(newName, ch.settings.name, sizeof(newName) - 1);
+        newName[sizeof(newName) - 1] = '\0';
+    }
+
+    bool changed = (!slot.valid ||
+                    slot.role != newRole ||
+                    slot.uplink_enabled != newUplink ||
+                    slot.downlink_enabled != newDownlink ||
+                    strcmp(slot.name, newName) != 0);
+
+    slot.valid = true;
+    slot.role = newRole;
+    slot.uplink_enabled = newUplink;
+    slot.downlink_enabled = newDownlink;
+    memcpy(slot.name, newName, sizeof(slot.name));
+
+    if (newRole != meshtastic_Channel_Role_DISABLED) {
+        log_i(
+            "[MQTT] Synced radio channel[%d]: role=%d, name='%s' (topic='%s'), uplink=%d, downlink=%d",
+            (int)ch.index,
+            (int)newRole,
+            newName,
+            mqtt_resolve_channel_name_locked(slot),
+            (int)newUplink,
+            (int)newDownlink
+        );
+    } else {
+        log_d("[MQTT] Synced radio channel[%d]: DISABLED", (int)ch.index);
+    }
+
+    return changed;
+}
+
+static bool mqtt_apply_lora_config_locked(const meshtastic_Config_LoRaConfig& lora_cfg) {
+    bool changed = (s_lora_use_preset != lora_cfg.use_preset ||
+                    s_lora_modem_preset != lora_cfg.modem_preset);
+    s_lora_use_preset = lora_cfg.use_preset;
+    s_lora_modem_preset = lora_cfg.modem_preset;
+    log_i(
+        "[MQTT] Synced radio LoRa preset: use_preset=%d, modem_preset=%d (default_channel='%s')",
+        (int)lora_cfg.use_preset,
+        (int)lora_cfg.modem_preset,
+        mqtt_modem_preset_to_channel_name(lora_cfg.use_preset, lora_cfg.modem_preset)
+    );
+    return changed;
+}
+
+static void mqtt_apply_mqtt_config(const meshtastic_ModuleConfig_MQTTConfig& mqtt_cfg) {
+    log_i(
+        "[MQTT] Discovered ModuleConfig.mqtt from Radio: enabled=%d, proxy_enabled=%d, json=%d, server='%s', root='%s', tls=%d",
+        mqtt_cfg.enabled,
+        mqtt_cfg.proxy_to_client_enabled,
+        mqtt_cfg.json_enabled,
+        mqtt_cfg.address,
+        mqtt_cfg.root,
+        mqtt_cfg.tls_enabled
+    );
+
+    bool shouldStart = false;
+    bool jsonChangedWhileConnected = false;
+    {
+        MqttLockGuard lock;
+        String rawAddress = String(mqtt_cfg.address);
+        bool prevJson = s_radio_json_enabled;
+        s_radio_json_enabled = mqtt_cfg.json_enabled;
+        currentStatus.radio_json_enabled = mqtt_cfg.json_enabled;
+        currentStatus.radio_proxy_enabled = (mqtt_cfg.enabled && mqtt_cfg.proxy_to_client_enabled);
+        currentStatus.radio_root = String(mqtt_cfg.root).isEmpty() ? "msh" : String(mqtt_cfg.root);
+        currentStatus.radio_tls = mqtt_cfg.tls_enabled;
+        currentStatus.radio_user = String(mqtt_cfg.username);
+        radioPassword = String(mqtt_cfg.password);
+
+        String server = rawAddress.isEmpty() ? "mqtt.meshtastic.org" : rawAddress;
+        uint16_t port = currentStatus.radio_tls ? 8883 : 1883;
+
+        // If the radio address explicitly specifies a port (e.g. "160.16.104.222:1883" or "broker.local:8883")
+        int colonIdx = server.indexOf(':');
+        if (colonIdx > 0) {
+            String portStr = server.substring(colonIdx + 1);
+            server = server.substring(0, colonIdx);
+            int parsedPort = portStr.toInt();
+            if (parsedPort > 0 && parsedPort <= 65535) {
+                port = (uint16_t)parsedPort;
+            }
+        }
+
+        currentStatus.radio_server = server;
+        currentStatus.radio_port = port;
+
+        if (!currentStatus.radio_proxy_enabled) {
+            const char* reason = !mqtt_cfg.enabled ? "MQTT Disabled on Radio (Enable 'MQTT' in App)" : "Radio Proxy Disabled (Enable 'Proxy to Client' in App)";
+            log_w("[MQTT] Radio MQTT proxy is inactive (%s). Stopping client.", reason);
+            mqtt_net_stop_client();
+            bridge_clear_mqtt_to_ble_queue();
+            mqtt_net_set_state(MQTT_STATE_DISABLED, reason);
+            return;
+        }
+
+        if (currentConfig.enabled && bridge_is_ble_connected()) {
+            currentStatus.active_root = currentStatus.radio_root;
+
+            bool configChanged = (!currentSession.is_active ||
+                                  currentSession.server != currentStatus.radio_server ||
+                                  currentSession.port != currentStatus.radio_port ||
+                                  currentSession.user != currentStatus.radio_user ||
+                                  currentSession.pass != radioPassword ||
+                                  currentSession.root != currentStatus.active_root ||
+                                  currentSession.tls != currentStatus.radio_tls ||
+                                  currentSession.tls_insecure != currentConfig.tls_insecure ||
+                                  currentSession.custom_ca != currentConfig.custom_ca);
+
+            if (configChanged || !mqttClient) {
+                if (currentSession.is_active) {
+                    log_i("[MQTT] Radio configuration changed while connected. Reconnecting broker...");
+                    bridge_clear_mqtt_to_ble_queue();
+                }
+                shouldStart = true;
+            } else {
+                jsonChangedWhileConnected = (prevJson != s_radio_json_enabled);
+                log_d("[MQTT] Received identical radio ModuleConfig.mqtt - maintaining existing session.");
+            }
+        }
+    }
+
+    if (shouldStart) {
+        mqtt_net_start_synced_client();
+    } else if (jsonChangedWhileConnected) {
+        mqtt_sync_subscriptions();
+    }
+}
+
+static void mqtt_apply_admin_packet(const meshtastic_MeshPacket& pkt, bool isFromRadio) {
+    if (pkt.which_payload_variant != meshtastic_MeshPacket_decoded_tag ||
+        pkt.decoded.portnum != meshtastic_PortNum_ADMIN_APP ||
+        pkt.decoded.payload.size == 0) {
+        return;
+    }
+
+    // Ignore remote-node admin traffic relayed across the mesh; only track edits/responses for the connected radio.
+    uint32_t peerNode = isFromRadio ? pkt.from : pkt.to;
+    {
+        MqttLockGuard lock;
+        if (s_local_node_num != 0 && peerNode != 0 && peerNode != s_local_node_num) {
+            return;
+        }
+    }
+
+    bool syncSubs = false;
+    bool applyMqtt = false;
+    meshtastic_ModuleConfig_MQTTConfig mqttCfgCopy = meshtastic_ModuleConfig_MQTTConfig_init_default;
+
+    {
+        MqttLockGuard lock;
+        s_admin_scratch = meshtastic_AdminMessage_init_default;
+        pb_istream_t stream = pb_istream_from_buffer(pkt.decoded.payload.bytes, pkt.decoded.payload.size);
+        if (!pb_decode(&stream, meshtastic_AdminMessage_fields, &s_admin_scratch)) {
+            return;
+        }
+
+        switch (s_admin_scratch.which_payload_variant) {
+            case meshtastic_AdminMessage_set_channel_tag:
+                syncSubs = mqtt_apply_channel_locked(s_admin_scratch.set_channel);
+                break;
+            case meshtastic_AdminMessage_get_channel_response_tag:
+                syncSubs = mqtt_apply_channel_locked(s_admin_scratch.get_channel_response);
+                break;
+            case meshtastic_AdminMessage_set_config_tag:
+                if (s_admin_scratch.set_config.which_payload_variant == meshtastic_Config_lora_tag) {
+                    syncSubs = mqtt_apply_lora_config_locked(s_admin_scratch.set_config.payload_variant.lora);
+                }
+                break;
+            case meshtastic_AdminMessage_get_config_response_tag:
+                if (s_admin_scratch.get_config_response.which_payload_variant == meshtastic_Config_lora_tag) {
+                    syncSubs = mqtt_apply_lora_config_locked(s_admin_scratch.get_config_response.payload_variant.lora);
+                }
+                break;
+            case meshtastic_AdminMessage_set_module_config_tag:
+                if (s_admin_scratch.set_module_config.which_payload_variant == meshtastic_ModuleConfig_mqtt_tag) {
+                    mqttCfgCopy = s_admin_scratch.set_module_config.payload_variant.mqtt;
+                    applyMqtt = true;
+                }
+                break;
+            case meshtastic_AdminMessage_get_module_config_response_tag:
+                if (s_admin_scratch.get_module_config_response.which_payload_variant == meshtastic_ModuleConfig_mqtt_tag) {
+                    mqttCfgCopy = s_admin_scratch.get_module_config_response.payload_variant.mqtt;
+                    applyMqtt = true;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (applyMqtt) {
+        mqtt_apply_mqtt_config(mqttCfgCopy);
+    }
+    if (syncSubs) {
+        mqtt_sync_subscriptions();
+    }
+}
+
 bool mqtt_net_handle_from_radio(const uint8_t* data, size_t len) {
     if (!data || len == 0) {
         return false;
@@ -675,90 +1260,60 @@ bool mqtt_net_handle_from_radio(const uint8_t* data, size_t len) {
 
     if (!pb_decode(&stream, meshtastic_FromRadio_fields, &radio_msg)) {
         // Not a valid FromRadio packet or decoding failed
+        log_d("[MQTT] FromRadio pb_decode skipped/failed (len=%zu, err=%s)", len, PB_GET_ERROR(&stream));
         return false;
     }
 
-    // 1. Check for ModuleConfig.mqtt packets (Auto-Sync from Radio)
-    if (radio_msg.which_payload_variant == meshtastic_FromRadio_moduleConfig_tag) {
-        if (radio_msg.moduleConfig.which_payload_variant == meshtastic_ModuleConfig_mqtt_tag) {
-            const meshtastic_ModuleConfig_MQTTConfig& mqtt_cfg = radio_msg.moduleConfig.payload_variant.mqtt;
-            log_i(
-                "[MQTT] Discovered ModuleConfig.mqtt from Radio: enabled=%d, proxy_enabled=%d, server='%s', root='%s', tls=%d",
-                mqtt_cfg.enabled,
-                mqtt_cfg.proxy_to_client_enabled,
-                mqtt_cfg.address,
-                mqtt_cfg.root,
-                mqtt_cfg.tls_enabled
-            );
-
-            bool shouldStart = false;
-            {
-                MqttLockGuard lock;
-                String rawAddress = String(mqtt_cfg.address);
-                currentStatus.radio_proxy_enabled = (mqtt_cfg.enabled && mqtt_cfg.proxy_to_client_enabled);
-                currentStatus.radio_root = String(mqtt_cfg.root).isEmpty() ? "msh" : String(mqtt_cfg.root);
-                currentStatus.radio_tls = mqtt_cfg.tls_enabled;
-                currentStatus.radio_user = String(mqtt_cfg.username);
-                radioPassword = String(mqtt_cfg.password);
-
-                String server = rawAddress.isEmpty() ? "mqtt.meshtastic.org" : rawAddress;
-                uint16_t port = currentStatus.radio_tls ? 8883 : 1883;
-
-                // If the radio address explicitly specifies a port (e.g. "160.16.104.222:1883" or "broker.local:8883")
-                int colonIdx = server.indexOf(':');
-                if (colonIdx > 0) {
-                    String portStr = server.substring(colonIdx + 1);
-                    server = server.substring(0, colonIdx);
-                    int parsedPort = portStr.toInt();
-                    if (parsedPort > 0 && parsedPort <= 65535) {
-                        port = (uint16_t)parsedPort;
-                    }
-                }
-
-                currentStatus.radio_server = server;
-                currentStatus.radio_port = port;
-
-                if (!currentStatus.radio_proxy_enabled) {
-                    const char* reason = !mqtt_cfg.enabled ? "MQTT Disabled on Radio (Enable 'MQTT' in App)" : "Radio Proxy Disabled (Enable 'Proxy to Client' in App)";
-                    log_w("[MQTT] Radio MQTT proxy is inactive (%s). Stopping client.", reason);
-                    mqtt_net_stop_client();
-                    bridge_clear_mqtt_to_ble_queue();
-                    mqtt_net_set_state(MQTT_STATE_DISABLED, reason);
-                    return false;
-                }
-
-                if (currentConfig.enabled && bridge_is_ble_connected()) {
-                    currentStatus.active_root = currentStatus.radio_root;
-
-                    bool configChanged = (!currentSession.is_active ||
-                                          currentSession.server != currentStatus.radio_server ||
-                                          currentSession.port != currentStatus.radio_port ||
-                                          currentSession.user != currentStatus.radio_user ||
-                                          currentSession.pass != radioPassword ||
-                                          currentSession.root != currentStatus.active_root ||
-                                          currentSession.tls != currentStatus.radio_tls ||
-                                          currentSession.tls_insecure != currentConfig.tls_insecure ||
-                                          currentSession.custom_ca != currentConfig.custom_ca);
-
-                    if (configChanged || !mqttClient) {
-                        if (currentSession.is_active) {
-                            log_i("[MQTT] Radio configuration changed while connected. Reconnecting broker...");
-                            bridge_clear_mqtt_to_ble_queue();
-                        }
-                        shouldStart = true;
-                    } else {
-                        log_d("[MQTT] Received identical radio ModuleConfig.mqtt - maintaining existing session.");
-                    }
-                }
-            }
-
-            if (shouldStart) {
-                mqtt_net_start_synced_client();
-            }
-        }
+    // Track connected radio's own node number to distinguish local vs remote AdminMessage packets
+    if (radio_msg.which_payload_variant == meshtastic_FromRadio_my_info_tag) {
+        MqttLockGuard lock;
+        s_local_node_num = radio_msg.my_info.my_node_num;
+        return false;
     }
 
-    // 2. Check for MqttClientProxyMessage (Uplink from Radio to MQTT)
+    // 1. Auto-sync per-channel downlink configuration (FromRadio.channel, sent during want_config_id)
+    if (radio_msg.which_payload_variant == meshtastic_FromRadio_channel_tag) {
+        bool changed = false;
+        {
+            MqttLockGuard lock;
+            changed = mqtt_apply_channel_locked(radio_msg.channel);
+        }
+        if (changed) {
+            mqtt_sync_subscriptions();
+        }
+        return false;
+    }
+
+    // 2. Auto-sync LoRa modem preset (FromRadio.config.lora, resolves default "" channel name e.g. "LongFast")
+    if (radio_msg.which_payload_variant == meshtastic_FromRadio_config_tag) {
+        if (radio_msg.config.which_payload_variant == meshtastic_Config_lora_tag) {
+            bool changed = false;
+            {
+                MqttLockGuard lock;
+                changed = mqtt_apply_lora_config_locked(radio_msg.config.payload_variant.lora);
+            }
+            if (changed) {
+                mqtt_sync_subscriptions();
+            }
+        }
+        return false;
+    }
+
+    // 3. Check for ModuleConfig.mqtt packets (Auto-Sync from Radio)
+    if (radio_msg.which_payload_variant == meshtastic_FromRadio_moduleConfig_tag) {
+        if (radio_msg.moduleConfig.which_payload_variant == meshtastic_ModuleConfig_mqtt_tag) {
+            mqtt_apply_mqtt_config(radio_msg.moduleConfig.payload_variant.mqtt);
+        }
+        return false;
+    }
+
+    // 3b. Inspect AdminMessage responses from the local radio (e.g., get_channel_response)
+    if (radio_msg.which_payload_variant == meshtastic_FromRadio_packet_tag) {
+        mqtt_apply_admin_packet(radio_msg.packet, true);
+        return false;
+    }
+
+    // 4. Check for MqttClientProxyMessage (Uplink from Radio to MQTT)
     if (radio_msg.which_payload_variant == meshtastic_FromRadio_mqttClientProxyMessage_tag) {
         const meshtastic_MqttClientProxyMessage& proxy_msg = radio_msg.mqttClientProxyMessage;
         log_d("[MQTT] Intercepted MqttClientProxyMessage for topic '%s'", proxy_msg.topic);
@@ -778,6 +1333,33 @@ bool mqtt_net_handle_from_radio(const uint8_t* data, size_t len) {
     return false;
 }
 
+void mqtt_net_handle_to_radio(const uint8_t* data, size_t len) {
+    if (!data || len == 0 || !s_mqtt_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    bool hasAdminPacket = false;
+    meshtastic_MeshPacket pktCopy = meshtastic_MeshPacket_init_default;
+    {
+        MqttLockGuard lock;
+        s_to_radio_scratch = meshtastic_ToRadio_init_default;
+        pb_istream_t stream = pb_istream_from_buffer(data, len);
+        if (!pb_decode(&stream, meshtastic_ToRadio_fields, &s_to_radio_scratch)) {
+            return;
+        }
+        if (s_to_radio_scratch.which_payload_variant == meshtastic_ToRadio_packet_tag &&
+            s_to_radio_scratch.packet.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+            s_to_radio_scratch.packet.decoded.portnum == meshtastic_PortNum_ADMIN_APP) {
+            pktCopy = s_to_radio_scratch.packet;
+            hasAdminPacket = true;
+        }
+    }
+
+    if (hasAdminPacket) {
+        mqtt_apply_admin_packet(pktCopy, false);
+    }
+}
+
 MqttStatus mqtt_net_get_status() {
     MqttStatus st;
     {
@@ -788,6 +1370,7 @@ MqttStatus mqtt_net_get_status() {
     }
     st.msgs_published = s_msgs_published.load(std::memory_order_relaxed);
     st.msgs_received = s_msgs_received.load(std::memory_order_relaxed);
+    st.msgs_filtered = s_msgs_filtered.load(std::memory_order_relaxed);
     st.msgs_invalid = s_msgs_invalid.load(std::memory_order_relaxed);
     return st;
 }
