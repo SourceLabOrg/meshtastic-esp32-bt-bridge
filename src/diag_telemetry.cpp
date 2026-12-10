@@ -140,6 +140,8 @@ void diag_telemetry_format_json(const SystemTelemetrySnapshot& s, Print& out) {
     utils_escape_json_print(out, s.mqtt.state_str);
     out.print("\",\"radio_proxy_enabled\":");
     out.print(s.mqtt.radio_proxy_enabled ? "true" : "false");
+    out.print(",\"radio_json_enabled\":");
+    out.print(s.mqtt.radio_json_enabled ? "true" : "false");
     out.print(",\"active_server\":\"");
     utils_escape_json_print(out, s.mqtt.active_server);
     out.print("\",\"active_port\":");
@@ -148,10 +150,14 @@ void diag_telemetry_format_json(const SystemTelemetrySnapshot& s, Print& out) {
     out.print(s.mqtt.active_tls ? "true" : "false");
     out.print(",\"active_root\":\"");
     utils_escape_json_print(out, s.mqtt.active_root);
+    out.print("\",\"subscribed_topics\":\"");
+    utils_escape_json_print(out, s.mqtt.subscribed_topics);
     out.print("\",\"published\":");
     out.print(s.mqtt.msgs_published);
     out.print(",\"received\":");
     out.print(s.mqtt.msgs_received);
+    out.print(",\"filtered\":");
+    out.print(s.mqtt.msgs_filtered);
     out.print(",\"dropped\":");
     out.print(s.mqtt.msgs_dropped);
     out.print(",\"invalid\":");
@@ -299,6 +305,11 @@ void diag_telemetry_format_prometheus(const SystemTelemetrySnapshot& s, Print& o
               "# TYPE meshbridge_mqtt_connected gauge\n"
               "meshbridge_mqtt_connected ");
     out.println((s.mqtt.state == MQTT_STATE_CONNECTED) ? "1" : "0");
+
+    out.print("# HELP meshbridge_mqtt_filtered_total Inbound MQTT messages dropped by downlink channel and subtopic filter\n"
+              "# TYPE meshbridge_mqtt_filtered_total counter\n"
+              "meshbridge_mqtt_filtered_total ");
+    out.println(s.mqtt.msgs_filtered);
 }
 
 static void diagTelemetryTask(void* parameter) {

@@ -304,7 +304,7 @@ static bool pollFromRadio() {
 
     /*
      * Pass the raw packet to the MQTT subsystem to determine if it's relevant:
-     *   - Discovers and auto-syncs ModuleConfig.mqtt settings from the radio.
+     *   - Discovers and auto-syncs ModuleConfig.mqtt, LoRaConfig, and Channel settings from the radio.
      *   - Publishes MqttClientProxyMessage uplink packets to the active MQTT broker.
      *
      * Returns true if consumed exclusively by MQTT, false if it should be forwarded to TCP clients.
@@ -488,6 +488,7 @@ static void bridgeBleTask(void* parameter) {
             // the radio's ToRadio buffer, while still allowing FromRadio reads to execute immediately at 0ms delay.
             bool canWriteNow = (millis() - lastBleWriteMs) >= BLE_WRITE_PACING_MS;
             bool hasPacket = false;
+            bool isTcpSource = false;
 
             if (canWriteNow) {
                 // If we have a pending read from the radio, do not block waiting on the TCP queue (0 ticks).
@@ -497,6 +498,7 @@ static void bridgeBleTask(void* parameter) {
                 // High Priority: App / TCP commands and direct chat messages are checked first.
                 if (xQueueReceive(tcp_to_ble_queue, &packet, waitTicks) == pdTRUE) {
                     hasPacket = true;
+                    isTcpSource = true;
                 }
                 // Normal Priority: Background MQTT downlink packets are checked after the TCP window.
                 else if (xQueueReceive(mqtt_to_ble_queue, &packet, 0) == pdTRUE) {
@@ -513,6 +515,9 @@ static void bridgeBleTask(void* parameter) {
                     if (success) {
                         log_d("[Bridge-BLE] Write success");
                         s_ble_tx_count.fetch_add(1, std::memory_order_relaxed);
+                        if (isTcpSource) {
+                            mqtt_net_handle_to_radio(packet.data, packet.len);
+                        }
                     } else {
                         log_e("[Bridge-BLE] ERROR: Failed to write packet to ToRadio characteristic");
                         s_ble_invalid_count.fetch_add(1, std::memory_order_relaxed);

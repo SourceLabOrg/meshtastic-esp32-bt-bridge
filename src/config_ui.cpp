@@ -49,6 +49,10 @@ const char index_html[] PROGMEM = R"rawliteral(
   .info-row { display: flex; justify-content: space-between; margin: 8px 0; font-size: 14px; }
   .info-label { color: #65676b; font-weight: 500; }
   .info-val { font-family: monospace; font-weight: 600; color: #050505; word-break: break-all; }
+  .sub-toggle { color: #0066cc; text-decoration: none; cursor: pointer; font-family: monospace; font-weight: 600; }
+  .sub-toggle:hover { text-decoration: underline; }
+  .sub-list { margin: -2px 0 8px 0; text-align: right; font-family: monospace; font-size: 13px; font-weight: 600; color: #050505; overflow-wrap: anywhere; }
+  .sub-list div { margin: 2px 0; }
   label { font-weight: 600; margin-top: 12px; display: block; color: #444; font-size: 13px; }
   input, select { width: 100%; padding: 10px; margin: 6px 0 12px; border: 1px solid #ccd0d5; border-radius: 6px; font-size: 14px; background: #fff; }
   button { width: 100%; padding: 10px; margin: 6px 0; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; font-weight: 600; transition: background-color 0.2s, opacity 0.2s; }
@@ -251,6 +255,11 @@ const char index_html[] PROGMEM = R"rawliteral(
           <span class="info-label">Root Topic:</span>
           <span class="info-val" id="view-mqtt-root">msh</span>
         </div>
+        <div class="info-row">
+          <span class="info-label">Subscriptions:</span>
+          <span class="info-val" id="view-mqtt-subs-summary" style="word-break:normal;">(Waiting for broker)</span>
+        </div>
+        <div id="view-mqtt-subs-panel" class="sub-list" style="display:none;"></div>
         <div class="info-row">
           <span class="info-label">Traffic:</span>
           <span class="info-val">▲ <span id="view-mqtt-tx">0</span> sent / ▼ <span id="view-mqtt-rx">0</span> rcvd · <span title="Downlink messages rejected due to oversized MQTT topic/payload or Protobuf encoding failure."><span id="view-mqtt-inv">0</span> invalid</span></span>
@@ -507,6 +516,19 @@ const char index_html[] PROGMEM = R"rawliteral(
         });
     }
 
+    let mqttSubsExpanded = false;
+
+    function toggleMqttSubs(e) {
+      if (e) e.preventDefault();
+      mqttSubsExpanded = !mqttSubsExpanded;
+      const panel = document.getElementById('view-mqtt-subs-panel');
+      const link = document.querySelector('#view-mqtt-subs-summary .sub-toggle');
+      if (panel) panel.style.display = mqttSubsExpanded ? 'block' : 'none';
+      if (link) {
+        link.textContent = link.textContent.replace(/[▸▾]$/, mqttSubsExpanded ? '▾' : '▸');
+      }
+    }
+
     function toggleEditMqtt(edit) {
       // Reset inputs
       if (edit && currentConfig) {
@@ -695,6 +717,34 @@ const char index_html[] PROGMEM = R"rawliteral(
               document.getElementById('view-mqtt-broker').innerText = '(Waiting for radio)';
             }
             document.getElementById('view-mqtt-root').innerText = m.active_root || m.radio_root || 'msh';
+            const subsSummary = document.getElementById('view-mqtt-subs-summary');
+            const subsPanel = document.getElementById('view-mqtt-subs-panel');
+            if (subsSummary && subsPanel) {
+              const topics = m.subscribed_topics
+                ? m.subscribed_topics.split(',').map(t => t.trim()).filter(Boolean)
+                : [];
+              subsSummary.innerHTML = '';
+              subsPanel.innerHTML = '';
+              if (topics.length > 0) {
+                const link = document.createElement('a');
+                link.href = '#';
+                link.className = 'sub-toggle';
+                link.onclick = toggleMqttSubs;
+                const label = topics.length === 1 ? '1 topic' : topics.length + ' topics';
+                link.textContent = label + (mqttSubsExpanded ? ' ▾' : ' ▸');
+                subsSummary.appendChild(link);
+
+                topics.forEach(topic => {
+                  const row = document.createElement('div');
+                  row.textContent = topic;
+                  subsPanel.appendChild(row);
+                });
+                subsPanel.style.display = mqttSubsExpanded ? 'block' : 'none';
+              } else {
+                subsSummary.textContent = (m.state === 'Connected') ? '(None — uplink only)' : '(Waiting for broker)';
+                subsPanel.style.display = 'none';
+              }
+            }
             const mqttTx = document.getElementById('view-mqtt-tx');
             if (mqttTx) mqttTx.innerText = m.published || 0;
             const mqttRx = document.getElementById('view-mqtt-rx');
